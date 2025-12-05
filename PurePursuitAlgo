@@ -1,0 +1,1959 @@
+# ---------------------------------------------------------------------------- #
+#                                                                              #
+# 	Module:       main.py                                                      #
+# 	Author:       doofu                                                        #
+# 	Created:      5/25/2025, 3:35:22 PM                                        #
+# 	Description:  V5 project                                                   #
+#                                                                              #
+# ---------------------------------------------------------------------------- #
+
+# Library imports
+from vex import *
+import math
+import time
+
+# Set up for all of our sensors pnuematics electronics and some variables
+brain = Brain()
+controller1 = Controller(PRIMARY)
+controller2 = Controller(PARTNER)  
+frontright = Motor(Ports.PORT1)
+backright = Motor(Ports.PORT2)
+stackright = Motor(Ports.PORT3)
+frontleft = Motor(Ports.PORT4)
+backleft = Motor(Ports.PORT6)
+stackleft = Motor(Ports.PORT7)
+preroller = Motor(Ports.PORT14)
+stage1 = Motor(Ports.PORT8, True)
+stagem = Motor(Ports.PORT16)
+stage3 = Motor(Ports.PORT21, True)
+inertial = Inertial(Ports.PORT11)
+odometrylr = Rotation(Ports.PORT12)
+odometryfb = Rotation(Ports.PORT15)
+colorsense = Optical(Ports.PORT13)
+actuator = DigitalOut(brain.three_wire_port.a)
+gate = DigitalOut(brain.three_wire_port.b)
+scraper = DigitalOut(brain.three_wire_port.c)
+Colorsort = DigitalOut(brain.three_wire_port.d)
+selector = Potentiometer(brain.three_wire_port.e)
+preroller.set_velocity(100, PERCENT)
+stage1.set_velocity(100, PERCENT)  
+stagem.set_velocity(100, PERCENT)
+stage3.set_velocity(100, PERCENT)
+loaded = 1
+up = False
+open = False
+scraping = False
+last_fb_deg = 0
+last_lr_deg = 0
+robot_x = 0.0
+robot_y = 0.0
+last_robot_x = 0.0
+last_robot_y = 0.0
+odom_enabled = True
+robot_theta = 0.0
+inertial.calibrate()
+inertial.set_heading(0, DEGREES)
+
+# --- class for all driver controls --- #
+class drivercontrols:
+    def loading(self):
+        global loaded, open
+        #this function is for when we are  filling the snail, allows us to stop stages as they fill
+        if controller1.buttonL1.pressing() and loaded == 0:
+            preroller.spin(REVERSE)
+            stage1.spin(REVERSE)
+            stagem.spin(FORWARD)
+            stage3.spin(FORWARD)
+
+        if controller1.buttonL1.pressing() and loaded == 1:
+            preroller.spin(REVERSE)
+            stage1.spin(REVERSE)
+            stagem.spin(FORWARD)
+
+        if controller1.buttonL1.pressing() and loaded == 2:
+            preroller.spin(REVERSE)
+            stage1.spin(REVERSE)
+        
+        if controller1.buttonL1.pressing() and loaded == 3:
+            preroller.spin(REVERSE)
+
+        if not controller1.buttonL1.pressing() and not controller1.buttonR1.pressing() and not controller1.buttonR2.pressing():
+            preroller.stop()
+            stage1.stop()
+            stage3.stop()
+
+        if controller2.buttonR1.pressing() and loaded == 0:
+            stage3.stop()
+            loaded = 1
+            wait(200, MSEC)  
+
+        if controller2.buttonR1.pressing() and loaded == 1:
+            stagem.stop()
+            loaded = 2
+            wait(200, MSEC)
+
+        if controller2.buttonR1.pressing() and loaded == 2:
+            stage1.stop()
+            loaded = 3
+            wait(200, MSEC)
+
+        if controller2.buttonR1.pressing() and loaded == 3:
+            stage3.stop()
+            loaded = 1
+            wait(200, MSEC)
+
+        if open == True and controller2.buttonL1.pressing():
+            gate.set(True)
+            open = False
+
+    def upperdump(self):
+        global open
+        # this function is for scoring out the top of the intake
+        if controller1.buttonR1.pressing() and open == False:
+            gate.set(False)
+            open = True
+        if controller1.buttonR1.pressing():
+            preroller.spin(REVERSE)
+            stage1.spin(REVERSE)
+            stagem.spin(FORWARD)
+            stage3.spin(FORWARD)
+        if not controller1.buttonL1.pressing() and not controller1.buttonR1.pressing() and not controller1.buttonR2.pressing():
+            preroller.stop()
+            stage1.stop()
+            stagem.stop()
+            stage3.stop()
+
+    def lowerdump(self):
+        # this function is for scoring out the lower intake
+        global open
+        if controller1.buttonR2.pressing() and open == False:
+            gate.set(False)
+            open = True
+        if controller1.buttonR2.pressing():
+            preroller.spin(FORWARD)
+            stage1.spin(FORWARD)
+            stagem.spin(REVERSE)
+            stage3.spin(REVERSE)
+        if not controller1.buttonL1.pressing() and not controller1.buttonR1.pressing() and not controller1.buttonR2.pressing():
+            preroller.stop()
+            stage1.stop()
+            stagem.stop()
+            stage3.stop()
+
+    def actuation(self):
+        # creates a toggle for lifting and dropping the intake for variable scoring
+        global up
+        if controller1.buttonRight.pressing() and up == False:
+            actuator.set(True)
+            up = True
+            wait(200, MSEC)  # Wait to prevent rapid toggling
+
+        if controller1.buttonRight.pressing() and up == True:
+            actuator.set(False)
+            up = False
+            wait(200, MSEC)  # Wait to prevent rapid toggling
+
+    def scrape(self):
+        # creates a toggle for dropping and lifting up the matchload scraper
+        global scraping
+        if controller1.buttonL2.pressing() and scraping == False:
+            scraper.set(True)
+            scraping = True
+            wait(200, MSEC)  # Wait to prevent rapid toggling
+
+        if controller1.buttonL2.pressing() and scraping == True:
+            scraper.set(False)
+            scraping = False
+            wait(200, MSEC)  # Wait to prevent rapid toggling
+
+    def colorsort(self):
+        # color sorting, changes color based on alliance
+        if colorsense.color() == Color.RED:
+            wait(150, MSEC) 
+            Colorsort.set(True)
+            wait(300, MSEC)
+        else:
+            Colorsort.set(False)
+
+# --- Independant PID controllers --- #
+# (Mainly as a backup incase i dont get pure pursuit before moa)
+
+# turning PID loop
+# Tuning constants
+KP = 0.43      # Proportional gain
+KI = 0.0    # Integral gain
+KD = 0.9    # Derivative gain
+
+MAX_SPEED = 73   # Max motor speed (percent)
+MIN_SPEED = 1    # Minimum speed to prevent stalling
+ERROR_THRESHOLD = 0.7  # Degrees
+SETTLE_TIME = 0.3  # Seconds at target
+
+def PID_turn_to_heading(target_angle, timeout):
+    global odom_enabled, last_fb_deg, last_lr_deg
+    error = 0
+    last_error = 0
+    integral = 0
+    derivative = 0
+    # disables odometry tracking so the readings dont tweak when we turn
+    odom_enabled = False 
+    start_time = time.time()
+    at_target_time = time.time()
+
+    while True:
+        # Read current heading
+        current_angle = inertial.heading()
+        error = target_angle - current_angle
+
+        # Normalize error to -180 to 180 range
+        while error > 180:
+            error -= 360
+        while error < -180:
+            error += 360
+
+        # PID math
+        integral += error
+        derivative = error - last_error
+        last_error = error
+
+        # PID output
+        output = KP * error + KI * integral + KD * derivative
+
+        # Clamp output to motor limits
+        output = max(min(output, MAX_SPEED), -MAX_SPEED)
+        output += MIN_SPEED
+
+        # Spin motors in opposite directions to turn
+        set_drive(output, -output)
+
+        # Check if we're at the target
+        if abs(error) < ERROR_THRESHOLD:
+            if time.time() - at_target_time >= SETTLE_TIME:
+                break  # Finished turning
+        else:
+            at_target_time = time.time()
+
+        if time.time() - start_time > timeout:
+            break  # Timeout
+
+        wait(15, MSEC)
+
+    # Stop motors
+    stop_drive()
+    last_fb_deg = odometryfb.position(DEGREES)
+    last_lr_deg = odometrylr.position(DEGREES)
+    odom_enabled = True
+
+# --- Forward backward PID loop --- #
+
+# PID constants
+DKP = 3.15
+DKI = 0.001
+DKD = 0.008
+
+# Heading + Drift correction
+HEADING_KP = 0.06  # Constant for heading correction
+DRIFT_KP = 3.67  # Constant for drift correction
+
+# Control loop delay (seconds)
+DDT = 0.02
+
+# Acceptable error threshold (CM)
+THRESHOLD = 1
+
+# Helper functions
+def clamp(value, min_value, max_value):
+    return max(min(value, max_value), min_value)
+
+# Slew rate limiter
+MAX_POWER_CHANGE = 0.8  # max power change per loop iteration
+
+last_left_power = 0
+last_right_power = 0
+
+def ramp_power(target_power, last_power):
+    diff = target_power - last_power
+    if abs(diff) > MAX_POWER_CHANGE:
+        diff = MAX_POWER_CHANGE if diff > 0 else -MAX_POWER_CHANGE   
+    return last_power + diff
+
+# Function to drive a specific distance using PID control
+def drive_distance_pid(target_distance_inches, max_speed, dtimeout):
+    global last_left_power, last_right_power
+
+    integral = 0.0
+    previous_error = 0.0
+
+    start_time = time.time()
+    at_target_time = time.time()
+
+    # Reset odometry
+    reset_odometry_to_0()
+
+    # Store initial encoder positions
+    initial_fb_deg = odometryfb.position(DEGREES)
+    initial_lr_deg = odometrylr.position(DEGREES)
+    initial_heading = inertial.heading()
+
+    while True:
+        # Get current encoder positions
+        fb_deg = odometryfb.position(DEGREES)
+        lr_deg = odometrylr.position(DEGREES)
+
+        # Convert to distance in inches
+        fb_dist = (fb_deg - initial_fb_deg) / 360.0 * (math.pi * ODO_DIAMETER)
+        lr_dist = (lr_deg - initial_lr_deg) / 360.0 * (math.pi * ODO_DIAMETER)
+
+        # PID error in forward distance
+        error = target_distance_inches - fb_dist
+
+        integral += error * DDT
+        derivative = (error - previous_error) / DDT
+        previous_error = error
+
+        forward_speed = DKP * error + DKI * integral + DKD * derivative
+        forward_speed = clamp(forward_speed, -max_speed, max_speed)
+
+        # Heading correction
+        current_heading = inertial.heading()
+        heading_error = current_heading - initial_heading
+        if heading_error > 180:
+            heading_error -= 360
+        elif heading_error < -180:
+            heading_error += 360
+
+        # Drift correction from left-right odometry
+        drift_correction = DRIFT_KP * lr_dist
+
+        # Combine into total turn correction
+        turn_correction = HEADING_KP * heading_error + drift_correction
+
+        # Target motor powers
+        target_left = clamp(forward_speed + turn_correction, -max_speed, max_speed)
+        target_right = clamp(forward_speed - turn_correction, -max_speed, max_speed)
+
+        # Smooth motor powers
+        left_power = ramp_power(target_left, last_left_power)
+        right_power = ramp_power(target_right, last_right_power)
+
+        last_left_power = left_power
+        last_right_power = right_power
+
+        # Set motors
+        set_drive(left_power, right_power)
+
+        if abs(forward_speed) < 25:  # If speed is low, stop corrections
+            turn_correction = 0
+            drift_correction = 0
+
+        # Exit conditions
+        if abs(error) <= THRESHOLD:
+            if time.time() - at_target_time >= SETTLE_TIME:
+                break
+        else:
+            at_target_time = time.time()
+
+        if time.time() - start_time > dtimeout:
+            break
+
+        wait(5, MSEC)
+
+    stop_drive()
+# --- End of independant PID controllers --- #
+
+# --- Start of Heading PID for Pure Pursuit --- #
+#(will hopefully replace indy PID's later on)
+# can in theory be used for anyting PID related
+
+class PID:
+    def __init__(self, kP=0.0, kI=0.0, kD=0.0, integral_limit=None):
+        self.kP = kP
+        self.kI = kI
+        self.kD = kD
+        self.integral_limit = integral_limit
+        self.last_error = 0.0
+        self.integral = 0.0
+
+    def reset(self):
+        self.last_error = 0.0
+        self.integral = 0.0
+
+    def update(self, error, dt):
+        derivative = (error - self.last_error) / dt if dt > 0 else 0
+        self.integral += error * dt
+
+        # Clamp integral to prevent windup
+        if self.integral_limit is not None:
+            self.integral = max(min(self.integral, self.integral_limit), -self.integral_limit)
+
+        output = (self.kP * error) + (self.kI * self.integral) + (self.kD * derivative)
+        self.last_error = error
+        return output
+    
+# --- End of Heading PID --- #
+
+# --- start of Pure Pursuit Algorithm --- # 
+
+WHEEL_DIAMETER = 10.16 #Centimeters
+ODO_DIAMETER = 5.08    #Centimeters
+TRACK_WIDTH = 26.67    #Centimeters
+
+# --- Odometry + Inertial-based Pure Pursuit ---
+
+def reset_odometry_to_0():
+    #resets odom to 0 all around
+    global last_fb_deg, last_lr_deg
+    odometryfb.reset_position()
+    odometrylr.reset_position()
+    last_fb_deg = odometryfb.position(DEGREES)
+    last_lr_deg = odometrylr.position(DEGREES)
+
+def reset_odometry_to_point(x, y):
+    # sets odometry to a coordinate set, used at the beginning of each auton
+    global last_left_deg, last_right_deg, robot_x, robot_y, robot_theta, last_fb_deg, last_lr_deg, last_heading_rad
+    odometryfb.reset_position()
+    odometrylr.reset_position()
+    last_left_deg = 0
+    last_right_deg = 0
+    robot_x = x
+    robot_y = y
+
+def get_robot_position():
+    # this is all of the positioning math, called evertime i need global coordinates
+    global last_fb_deg, last_lr_deg, robot_x, robot_y, robot_theta
+
+    if not odom_enabled:
+        return (last_robot_x, last_robot_y)  # Don't update if locked
+
+    # Get current encoder positions
+    fb_deg = odometryfb.position(DEGREES)
+    lr_deg = odometrylr.position(DEGREES)
+
+    # Convert to distance (in cm)
+    fb_dist = (fb_deg - last_fb_deg) / 360.0 * (math.pi * ODO_DIAMETER)
+    lr_dist = (lr_deg - last_lr_deg) / 360.0 * (math.pi * ODO_DIAMETER)
+
+    # Update for next call
+    last_fb_deg = fb_deg
+    last_lr_deg = lr_deg
+
+    # Get current heading
+    heading_rad = math.radians(inertial.heading())
+
+    # Calculate field-centric delta x/y
+    dx = fb_dist * math.sin(heading_rad) + lr_dist * math.cos(heading_rad)
+    dy = fb_dist * math.cos(heading_rad) - lr_dist * math.sin(heading_rad)
+
+    # Update position
+    robot_x += dx
+    robot_y += dy
+    robot_theta = heading_rad
+
+    return (robot_x, robot_y)
+
+def curvature(p1, p2, p3):
+    # function for calculation of path curvature
+    # p1, p2, p3 are (x, y) tuples
+    x1, y1 = p1
+    x2, y2 = p2
+    x3, y3 = p3
+
+    # Using the formula for curvature of three points
+    a = ((x2 - x1)**2 + (y2 - y1)**2) ** 0.5
+    b = ((x3 - x2)**2 + (y3 - y2)**2) ** 0.5
+    c = ((x3 - x1)**2 + (y3 - y1)**2) ** 0.5
+
+    # Prevent division by zero
+    if a * b * c == 0:
+        return 0
+
+    # Area of triangle (Heron's formula)
+    s = (a + b + c) / 2
+    area = (s * (s - a) * (s - b) * (s - c)) ** 0.5
+
+    # Curvature formula
+    return 4 * area / (a * b * c)
+
+def lookahead_from_curvature(curv, min_lookahead=8, max_lookahead=38, sharpness=7.0, offset=0.2):
+    """
+    Nonlinear mapping from curvature to lookahead using a logistic decay curve.
+    - Higher curvature, shorter lookahead
+    - Smooth transition, easy to tune
+
+    Parameters:
+        curv: absolute path curvature
+        min_lookahead: shortest lookahead allowed (cm)
+        max_lookahead: longest lookahead allowed (cm)
+        sharpness: how quickly the lookahead decays (higher = sharper drop)
+        offset: curvature offset to shift the curve left/right
+    """
+    curv = abs(curv)
+    decay = 1 / (1 + math.exp(sharpness * (curv - offset)))
+    return min_lookahead + (max_lookahead - min_lookahead) * decay
+
+def get_robot_heading():
+    # pulls robot heading
+    return math.radians(inertial.heading())
+
+def set_drive(left_percent, right_percent):
+    #sets drive to left speed, right speed, used for moving the robot in all aspects
+    frontright.spin(FORWARD, right_percent, PERCENT)
+    backright.spin(REVERSE, right_percent, PERCENT)
+    stackright.spin(FORWARD, right_percent, PERCENT)
+    frontleft.spin(FORWARD, left_percent, PERCENT)
+    backleft.spin(REVERSE, left_percent, PERCENT)
+    stackleft.spin(REVERSE, left_percent, PERCENT)
+
+def stop_drive():
+    set_drive(0,0)
+
+def normalize_angle(angle):
+    # angle normalixation math, made a function to reduce clutter
+    return (angle + math.pi) % (2 * math.pi) - math.pi
+
+def line_circle_intersections(center, radius, p1, p2):
+    """
+    all math for finding lookahead circle and path intersections
+    backbone of pure pursuit
+    returns all path points intersecting with the lookahead circle,
+    can be 0, 1, or 2 points, all math is from https://mathworld.wolfram.com/Circle-LineIntersection.html
+    """
+    cx, cy = center
+    x1, y1 = p1[:2]
+    x2, y2 = p2[:2]
+
+    dx = x2 - x1
+    dy = y2 - y1
+
+    fx = x1 - cx
+    fy = y1 - cy
+
+    a = dx * dx + dy * dy
+    b = 2 * (fx * dx + fy * dy)
+    c = (fx * fx + fy * fy) - radius * radius
+
+    discriminant = b * b - 4 * a * c
+
+    if discriminant < 0:
+        return []  # no intersection
+
+    discriminant = math.sqrt(discriminant)
+    t1 = (-b - discriminant) / (2 * a)
+    t2 = (-b + discriminant) / (2 * a)
+
+    points = []
+    if 0 <= t1 <= 1:
+        points.append((x1 + t1 * dx, y1 + t1 * dy))
+    if 0 <= t2 <= 1:
+        points.append((x1 + t2 * dx, y1 + t2 * dy))
+
+    return points
+
+def is_point_on_segment(p, a, b, tolerance=1e-6):
+    # checks to make sure the returned points are on the path segments
+    min_x, max_x = min(a[0], b[0]), max(a[0], b[0])
+    min_y, max_y = min(a[1], b[1]), max(a[1], b[1])
+    return min_x - tolerance <= p[0] <= max_x + tolerance and \
+           min_y - tolerance <= p[1] <= max_y + tolerance
+
+def convert_raw_points_to_tuples(raw_points):
+    """
+    Converts a flat list of [x, y, rpm, x, y, rpm, ...] 
+    into a list of tuples: (x, y, percent of 600rpm)
+
+    speed_percent = (rpm / 600) * 100
+    """
+    MAX_RPM = 600
+    converted = []
+    i = 0
+    while i + 2 < len(raw_points):
+        x = raw_points[i]
+        y = raw_points[i + 1]
+        rpm = raw_points[i + 2]
+        speed_percent = round((rpm / MAX_RPM) * 100, 2)
+        converted.append((x, y, speed_percent))
+        i +=3
+    return converted
+ 
+# --- class for handling all pure pursuit calculations and math --- #
+class SimplePurePursuit:
+    def __init__(self, path, finish_margin=2, starting_lookahead=30, reversed=False):
+        """
+        path: list of (x, y) tuples in CM
+        lookahead: lookahead distance in CM, dynamically adjusts based on path curvature
+        finish_margin: how close to last point to finish CM
+        current index: the point the robot is closest to on the path
+        reversed: indicates wether to run in reverse or not
+        headingPID: using PID class to calculate heading smoothly
+        """
+        self.path = path
+        self.finish_margin = finish_margin
+        self.current_index = 0
+        self.reversed = reversed
+        self.last_lookahead = starting_lookahead  # initial value, changes to path specific value within 15 MSEC of auton starting
+        self.max_lookahead_rate = 1  # max change per step (in cm) to prevent jerky motion 
+        self.heading_pid = PID(kP=22.5, kI=0.01, kD=0.67, integral_limit=1.0)
+        self.last_time = time.time()
+
+        if self.reversed:
+            self.heading_pid = PID(kP=28, kI=0.01, kD=0.4, integral_limit=1.0)  # heading PID constants for reverse paths
+
+    def euclidean(self, a, b):
+        # calculates distance between goal point and robot position
+        return ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+    
+    def better_goal_point(self, current, candidate, robot_pos):
+        # logic for choosing the best goal point found by the find lookahead point function
+        return self.euclidean(robot_pos, candidate) < self.euclidean(robot_pos, current)
+    
+    def find_lookahead_point(self, robot_pos, lookahead_radius):
+        # finds the goal point for the robot to drive towards on the path
+        # Check if robot is too far from path
+        min_dist = float('inf') 
+        for point in self.path:
+            d = self.euclidean(robot_pos, point[:2])
+            if d < min_dist:
+                min_dist = d
+        if min_dist > 30:
+            brain.screen.clear_screen()
+            brain.screen.set_cursor(1, 1)
+            brain.screen.print("Robot is lost!")
+            return None
+
+        goal_point = None
+        best_index = self.current_index
+        # logic involved with finding the goal points
+        for i in range(self.current_index, len(self.path) - 1):
+            start = self.path[i][:2]
+            end = self.path[i + 1][:2]
+
+            intersections = line_circle_intersections(robot_pos, lookahead_radius, start, end)
+
+            for pt in intersections:
+                if is_point_on_segment(pt, start, end):
+                    if goal_point is None or self.better_goal_point(goal_point, pt, robot_pos):
+                        goal_point = pt
+                        best_index = i
+
+        if goal_point is not None:
+            self.current_index = best_index
+            # Round x and y to 2 decimal places
+            goal_point = (round(goal_point[0], 2), round(goal_point[1], 2))
+            return goal_point
+        else:
+            return None  # No valid intersection found
+
+    def fallback_to_endpoint(self, robot_pos):
+        # Returns the final path point as a goal if the robot is not too far off
+        # used when lookahead circle goes over the endpoint of the path
+        dist = self.euclidean(robot_pos, self.path[-1])
+        if dist > 37:
+            brain.screen.print("Robot is lost!")
+            return None
+        return self.path[-1][:2]
+
+    def is_finished(self, robot_pos, robot_heading=None):
+        dist = self.euclidean(robot_pos, self.path[-1])
+        if robot_heading is not None:
+            target_angle = math.atan2(self.path[-1][1] - robot_pos[1], self.path[-1][0] - robot_pos[0])
+            angle_error = abs(target_angle - robot_heading)
+            normalize_angle(angle_error)
+            return dist < self.finish_margin and abs(angle_error) < math.radians(10)
+        return dist < self.finish_margin
+
+    def step(self, robot_pos, robot_heading, base_speed):
+        """
+        function that uses all previous elements to calculate left and right motor speeds to follow the path
+        calculates lookahead based on curvature of the path, 
+        finds the goal point based on robot centric positioning
+        calculates the target angle and uses heading PID to calculate turn gain for smooth motion
+        sets drive motor speeds based on all of the previous calculations
+        """
+        global target_angle, angle_error, turn, goal
+
+        if self.is_finished(robot_pos):
+            return 0, 0
+
+        # Curvature calculation
+        if 1 <= self.current_index < len(self.path) - 1:
+            if self.reversed:
+                curv = curvature(  
+                    self.path[self.current_index + 1][:2],
+                    self.path[self.current_index][:2],
+                    self.path[self.current_index - 1][:2]
+                )
+            else:
+                curv = curvature(
+                    self.path[self.current_index - 1][:2],
+                    self.path[self.current_index][:2],
+                    self.path[self.current_index + 1][:2]
+                )
+        else:
+            curv = 0
+
+        # Clamp near-zero curvature
+        if abs(curv) < 0.001:
+            curv = 0
+
+        # Dynamic lookahead adjustment
+        raw_lookahead = lookahead_from_curvature(curv)
+        delta = raw_lookahead - self.last_lookahead
+        delta = max(min(delta, self.max_lookahead_rate), -self.max_lookahead_rate)
+        self.last_lookahead += delta
+        dynamic_lookahead = 35
+
+        # Goal point
+        goal = self.find_lookahead_point(robot_pos, dynamic_lookahead)
+        if goal is None:
+            goal = self.fallback_to_endpoint(robot_pos)
+            brain.screen.set_cursor(1,1)
+            brain.screen.print("targeting endpoint")
+        goal = goal[:2] if goal is not None else None
+        if goal is None:
+            stop_drive()
+            brain.screen.clear_screen()
+            brain.screen.set_cursor(1, 1)
+            brain.screen.print("Aborting: Robot lost.")
+            return 0, 0
+
+        # Target angle
+        dx = goal[0] - robot_pos[0]
+        dy = goal[1] - robot_pos[1]
+        target_angle = -math.atan2(dy, dx) + math.pi / 2
+
+        if self.reversed:
+            target_angle += math.pi
+
+        # Angle error
+        angle_error = normalize_angle(target_angle - robot_heading)
+
+        # PID-based heading control
+        current_time = time.time()
+        dt = current_time - self.last_time
+        self.last_time = current_time
+        turn = self.heading_pid.update(angle_error, dt)
+
+        # Final speed calculations
+        if self.reversed:
+            turn = -turn
+            left_speed = -base_speed - turn
+            right_speed = -base_speed + turn
+        else:
+            left_speed = base_speed + turn
+            right_speed = base_speed - turn
+
+        # Speed clamping
+        left_speed = max(min(left_speed, 100), -100)
+        right_speed = max(min(right_speed, 100), -100)
+
+        return left_speed, right_speed
+
+def pure_pursuit(rawpath, startlookahead, reverse):
+    """ 
+    Function called during autonomous to run the pure pursuit algorithm
+    pulls robot position, converts the path into usable tuples with the parser
+    uses the step function to calculate motor velocities and runs the motors
+    at the set velocities
+    runs the algorithm every 8 milliseconds for accurate path following
+
+    """
+    # Convert path into useable tuples with correct speeds
+    path = convert_raw_points_to_tuples(rawpath)
+    
+    # Initialize the Pure Pursuit controller with the path and parameters
+    pp = SimplePurePursuit(path, finish_margin=2, starting_lookahead=startlookahead, reversed=reverse) 
+    
+    # Main loop for Pure Pursuit
+    while True:
+        robot_pos = get_robot_position()
+        robot_heading = get_robot_heading()
+        base_speed = pp.path[pp.current_index][2]
+        left_speed, right_speed = pp.step(robot_pos, robot_heading, base_speed)
+        set_drive(left_speed, right_speed)
+        brain.screen.clear_screen()
+        brain.screen.set_cursor(1,1)
+        brain.screen.print(robot_x, robot_y)
+        if pp.is_finished(robot_pos):
+            break
+        wait(12, MSEC)
+    stop_drive()
+
+# Pure Pursuit Algorithm ends here
+
+# --- Auton Paths --- #
+# all paths are flat lists pulled from Jerry.io, they are x, y, rpm
+
+RMG_path1 = [
+-158.48,-47.721,173.087,
+-156.743,-54.502,173.087,
+-154.269,-61.047,156.558,
+-150.786,-67.105,148.447,
+-146.227,-72.387,143.095,
+-140.638,-76.563,145.805,
+-134.124,-79.073,152.347,
+-127.24,-80.249,159.86,
+-120.252,-80.114,172.973,
+-113.338,-79.063,177.818,
+-106.561,-77.332,181.603,
+-99.94,-75.065,184.521,
+-93.489,-72.35,188.905,
+-87.197,-69.285,141.218,
+-81.048,-65.942,137.819,
+-75.035,-62.36,134.42,
+-69.151,-58.569,131.021,
+-63.393,-54.591,127.622,
+-57.757,-50.44,124.223,
+-52.244,-46.127,120.824,
+-46.857,-41.657,117.425,
+-41.606,-37.03,114.026,
+-36.535,-32.205,110.627,
+-31.655,-27.187,107.227,
+-29.359,-24.646,103.828
+]
+
+RMG_path2 = [
+-31.842,-27.217,103.828,
+-36.945,-32.007,101.784,
+-42.34,-36.466,99.739,
+-47.737,-40.921,97.694,
+-52.29,-46.206,95.649,
+-55.098,-52.593,93.605,
+-56.563,-59.432,91.56,
+-57.332,-66.387,89.515,
+-57.725,-73.376,87.47
+]
+
+RMG_path3 = [
+-60.492,-74.131,190.655,
+-65.538,-69.28,190.655,
+-70.358,-64.209,190.154,
+-75.071,-59.033,190.154,
+-79.458,-53.579,189.624,
+-83.728,-48.036,189.048,
+-87.698,-42.27,189.048,
+-91.422,-36.348,188.402,
+-94.96,-30.309,187.653,
+-98.087,-24.046,187.653,
+-100.949,-17.663,186.759,
+-103.534,-11.161,185.659,
+-105.717,-4.51,185.659,
+-107.47,2.264,184.274,
+-108.827,9.126,182.496,
+-109.732,16.061,180.178,
+-110.115,23.045,177.125,
+-109.894,30.038,173.089,
+-108.968,36.971,167.795,
+-107.215,43.738,161.023,
+-104.499,50.173,152.848,
+-100.693,56.02,144.062,
+-95.731,60.926,136.586,
+-89.534,64.114,135.636,
+-82.724,65.559,143.379,
+-75.752,65.302,153.654,
+-68.975,63.583,172.266,
+-62.542,60.822,178.849,
+-56.513,57.266,178.608,
+-50.841,53.173,161.783,
+-45.459,48.708,144.957,
+-40.299,43.981,128.132,
+-35.486,38.898,111.306,
+-28.377,30.832,94.481
+]
+
+RMP_path1 = [
+-158.025,-52.594,246.347,
+-156.928,-59.507,244.447,
+-155.715,-66.401,239.676,
+-154.283,-73.253,236.715,
+-152.555,-80.035,229.458,
+-150.401,-86.692,220.448,
+-147.658,-93.128,210.517,
+-144.154,-99.18,201.912,
+-139.772,-104.625,197.87,
+-134.527,-109.241,200.382,
+-128.575,-112.903,208.204,
+-122.142,-115.643,218.003,
+-115.425,-117.6,222.715,
+-108.543,-118.865,230.816,
+-101.59,-119.665,213.999,
+-94.602,-120.041,176.998,
+-87.603,-120.095,139.996,
+-79.927,-121.891,102.995
+]
+
+RMP_path2 = [
+-80.605,-119.917,155.714,
+-86.248,-119.818,155.714,
+-93.247,-119.738,155.714,
+-100.247,-119.657,155.714,
+-107.246,-119.577,155.714,
+-114.246,-119.496,138.141,
+-121.246,-119.416,107.568,
+-122.64,-119.4,95.995
+]
+
+RMP_path3 = [
+-118.603,-115.511,215.895,
+-113.562,-110.654,251,
+-108.521,-105.797,251,
+-103.48,-100.941,251,
+-98.439,-96.084,251,
+-93.397,-91.227,251,
+-88.356,-86.371,251,
+-83.315,-81.514,235.244,
+-78.274,-76.657,219.488,
+-73.233,-71.801,203.733,
+-68.192,-66.944,187.977,
+-63.151,-62.087,172.221,
+-58.11,-57.231,156.465,
+-53.068,-52.374,140.709,
+-48.027,-47.518,124.953,
+-42.16,-41.865,109.198
+]
+
+AWP_path4 = [
+-40.29,-36.843,109.198,
+-40.592,-29.85,248.748,
+-40.893,-22.856,249.198,
+-41.195,-15.863,249.649,
+-41.496,-8.869,250.099,
+-41.797,-1.876,250.55,
+-42.099,5.118,251,
+-42.4,12.111,189.402,
+-42.615,17.085,127.804
+]
+
+LMP_path1 = [
+-158.025,52.594,246.347,
+-156.928,59.507,244.447,
+-155.715,66.401,239.676,
+-154.283,73.253,236.715,
+-152.555,80.035,229.458,
+-150.401,86.692,220.448,
+-147.658,93.128,210.517,
+-144.154,99.18,201.912,
+-139.772,104.625,197.87,
+-134.527,109.241,200.382,
+-128.575,112.903,208.204,
+-122.142,115.643,218.003,
+-115.425,117.6,222.715,
+-108.543,118.865,230.816,
+-101.59,119.665,213.999,
+-94.602,120.041,176.998,
+-87.603,120.095,139.996,
+-79.927,121.891,102.995
+]
+
+LMP_path2 = [
+-80.605,119.917,155.714,
+-86.248,119.818,155.714,
+-93.247,119.738,155.714,
+-100.247,119.657,155.714,
+-107.246,119.577,155.714,
+-114.246,119.496,138.141,
+-121.246,119.416,120.568,
+-122.64,119.4,102.995
+]
+
+LMP_path3 = [
+-118.603,115.511,215.895,
+-113.562,110.654,251,
+-108.521,105.797,251,
+-103.48,100.941,251,
+-98.439,96.084,251,
+-93.397,91.227,251,
+-88.356,86.371,251,
+-83.315,81.514,235.244,
+-78.274,76.657,219.488,
+-73.233,71.801,203.733,
+-68.192,66.944,187.977,
+-63.151,62.087,172.221,
+-58.11,57.231,156.465,
+-53.068,52.374,140.709,
+-48.027,47.518,124.953,
+-42.16,41.865,109.198
+]
+
+tuning_path = [
+-158.48,-60.485,190.057,
+-151.491,-60.084,190.057,
+-144.5,-59.869,182.397,
+-137.503,-60.069,182.397,
+-130.567,-60.984,170.431,
+-123.802,-62.719,153.981,
+-117.469,-65.646,137.265,
+-112.226,-70.218,136.807,
+-108.557,-76.14,153.106,
+-106.302,-82.748,184.787,
+-105.094,-89.641,196.317,
+-104.272,-96.592,200.056,
+-103.486,-103.547,191.313,
+-102.434,-110.467,182.797,
+-100.737,-117.253,167.089,
+-98.19,-123.76,162.416,
+-94.651,-129.776,162.142,
+-90.132,-135.091,166.423,
+-84.797,-139.586,173.43,
+-78.879,-143.291,180.79,
+-72.586,-146.341,187.025,
+-65.989,-148.682,187.025,
+-59.245,-150.527,191.725,
+-52.435,-152.142,195.063,
+-45.51,-153.167,195.063,
+-38.582,-154.157,197.373,
+-31.602,-154.684,197.373,
+-24.621,-155.211,197.373,
+-17.626,-155.405,198.962,
+-10.627,-155.522,198.962,
+-3.628,-155.567,200.06,
+3.368,-155.346,200.06,
+10.365,-155.126,200.06,
+17.358,-154.838,200.827,
+24.34,-154.337,200.827,
+31.322,-153.836,200.827,
+38.304,-153.336,200.827,
+45.272,-152.674,201.159,
+52.238,-151.987,201.159,
+58.881,-149.945,174.518,
+65.166,-146.899,172.624,
+71.019,-143.091,172.184,
+76.324,-138.549,173.192,
+80.994,-133.354,175.31,
+84.986,-127.619,178.049,
+88.299,-121.464,180.961,
+90.966,-115,183.731,
+93.038,-108.319,186.192,
+94.573,-101.491,188.282,
+95.6,-94.567,188.282,
+96.141,-87.589,190.003,
+96.297,-80.594,191.386,
+96.104,-73.599,192.471,
+95.596,-66.62,193.298,
+94.796,-59.667,193.899,
+93.668,-52.759,193.899,
+92.255,-45.904,194.298,
+90.603,-39.104,194.511,
+88.719,-32.363,194.543,
+86.609,-25.689,194.391,
+84.194,-19.119,194.391,
+81.555,-12.637,194.039,
+78.687,-6.254,193.459,
+75.583,0.019,192.606,
+72.231,6.163,191.416,
+68.571,12.131,191.416,
+64.617,17.905,189.797,
+60.357,23.456,187.625,
+55.761,28.731,184.743,
+50.793,33.654,180.968,
+45.415,38.123,176.135,
+39.633,42.056,197.564,
+33.575,45.564,197.671,
+27.439,48.932,197.606,
+21.227,52.158,197.376,
+14.942,55.238,196.974,
+8.582,58.161,196.373,
+2.146,60.913,195.529,
+-4.368,63.472,194.367,
+-10.967,65.806,192.778,
+-17.653,67.874,190.594,
+-24.431,69.616,187.559,
+-31.301,70.947,183.293,
+-38.262,71.642,168.603,
+-45.251,71.51,156.521,
+-52.076,70.083,122.236,
+-58.191,66.782,103.31,
+-62.525,61.344,114.196,
+-64.447,54.65,153.118,
+-64.778,47.676,168.428,
+-63.977,40.726,186.421,
+-62.414,33.903,186.421,
+-60.333,27.221,191.249,
+-57.904,20.658,194.498,
+-55.238,14.188,196.721,
+-52.368,7.804,196.721,
+]
+
+skills_path1 = [
+-158.025,-52.594,256.018,
+-156.858,-59.496,255.47,
+-155.469,-66.356,254.922,
+-153.792,-73.151,254.374,
+-151.784,-79.856,253.826,
+-149.407,-86.439,253.278,
+-146.608,-92.854,252.73,
+-143.391,-99.069,252.182,
+-139.783,-105.066,227.632,
+-135.886,-110.88,203.082,
+-131.842,-116.594,178.532,
+-127.824,-122.326,153.981,
+-123.995,-128.185,129.431
+]
+
+skills_path3 = [
+-122.244,-126.015,199.039,
+-121.614,-119.043,225.231,
+-120.985,-112.071,251.423,
+-120.355,-105.1,277.615,
+-119.726,-98.128,303.808,
+-119.096,-91.156,330,
+-118.467,-84.185,330,
+-117.837,-77.213,330,
+-117.208,-70.241,330,
+-116.578,-63.27,330,
+-115.949,-56.298,330,
+-115.319,-49.327,330,
+-114.689,-42.355,330,
+-114.06,-35.383,330,
+-113.43,-28.412,330,
+-112.801,-21.44,330,
+-112.171,-14.468,330,
+-111.542,-7.497,330,
+-110.912,-0.525,330,
+-110.283,6.446,330,
+-109.653,13.418,330,
+-109.023,20.39,330,
+-108.394,27.361,330,
+-107.764,34.333,330,
+-107.135,41.305,330,
+-106.505,48.276,330,
+-105.876,55.248,330,
+-105.246,62.22,330,
+-104.617,69.191,298.505,
+-103.987,76.163,267.009,
+-103.358,83.134,235.514,
+-102.728,90.106,204.019,
+-102.098,97.078,172.523,
+-102.469,104.049,141.028,
+-102.839,111.021,109.532,
+-102.21,117.993,109.666
+]
+
+skills_path4 = [
+-99.141,116.036,90.591,
+-100.971,120.573,90.591,
+-107.958,120.15,90.591,
+-114.945,119.727,90.591,
+-121.932,119.304,90.591,
+-128.919,118.881,90.591,
+-135.907,118.459,90.591,
+-142.894,118.036,90.591,
+-146.608,117.876,90.591
+]
+
+skills_path5 = [
+-144.308,117.75,110.598,
+-142.189,118.098,110.731,
+-135.204,118.543,110.864,
+-128.218,118.988,110.998,
+-121.232,119.433,111.131,
+-114.246,119.878,111.264,
+-110.5,120.448,100.138 
+]
+
+skills_path6 = [
+-108.493,122.444,133.138,
+-104.252,127.982,155.011,
+-99.175,132.773,176.885,
+-93.508,136.86,198.758,
+-87.437,140.33,220.632,
+-81.09,143.278,242.506,
+-74.529,145.716,264.379,
+-67.828,147.732,286.253,
+-61.043,149.439,308.126,
+-54.195,150.883,315.937,
+-47.287,152.013,315.937,
+-40.343,152.885,317.69,
+-33.379,153.585,318.961,
+-26.396,154.065,318.961,
+-19.401,154.323,319.853,
+-12.404,154.454,320.436,
+-5.404,154.384,320.436,
+1.591,154.141,320.752,
+8.581,153.789,320.819,
+15.558,153.221,320.819,
+22.522,152.52,320.638,
+29.475,151.71,320.638,
+36.396,150.658,320.186,
+43.297,149.492,319.416,
+50.174,148.189,319.416,
+57,146.639,318.247,
+63.79,144.943,316.548,
+70.539,143.084,314.115,
+77.201,140.936,314.115,
+83.782,138.556,299.114,
+90.264,135.921,268.227,
+96.613,132.98,237.341,
+102.776,129.661,206.454,
+108.642,125.842,175.568,
+114.091,121.45,144.681,
+118.802,116.286,113.795,
+122.411,110.309,181.99
+]
+
+skills_path7 = [
+122.411,110.309,164.941,
+122.343,103.422,216.087,
+121.765,96.446,267.234,
+121.188,89.47,318.38,
+120.61,82.494,318.864,
+120.033,75.518,319.348,
+119.456,68.542,319.833,
+118.878,61.566,320.317,
+118.301,54.589,320.801,
+117.723,47.613,321.285,
+117.146,40.637,321.769,
+116.568,33.661,322.253,
+115.991,26.685,322.738,
+115.413,19.709,323.222,
+114.836,12.733,323.706,
+114.258,5.756,324.19,
+113.681,-1.22,324.674,
+113.103,-8.196,325.158,
+112.526,-15.172,325.643,
+111.949,-22.148,326.127,
+111.371,-29.124,326.611,
+110.794,-36.1,327.095,
+110.216,-43.077,327.579,
+109.639,-50.053,328.063,
+109.061,-57.029,328.548,
+108.484,-64.005,329.032,
+107.906,-70.981,329.516,
+107.329,-77.957,330,
+106.751,-84.933,299.114,
+106.174,-91.91,268.227,
+105.596,-98.886,237.341,
+105.019,-105.862,206.454,
+104.441,-112.838,175.568,
+103.864,-119.814,144.681,
+104.26,-128.809,113.795
+]
+
+skills_path8 = [
+104.26,-125.809,113.795,
+111.23,-125.169,88.221,
+118.201,-124.53,87.866,
+125.172,-123.891,87.511,
+132.143,-123.252,87.156,
+139.113,-122.613,86.801,
+146.084,-121.974,86.446
+]
+
+skills_path9 = [
+141.786,-122.899,81.623,
+134.905,-124.183,81.272,
+128.023,-125.467,80.921,
+121.142,-126.751,80.569,
+115.261,-133.035,80.218
+]
+
+skills_path10 = [
+109.019,-121.064,124.887,
+113.664,-115.835,198.961,
+117.614,-110.066,197.785,
+120.462,-103.688,196.609,
+122.018,-96.884,195.434,
+121.691,-89.917,194.258,
+119.705,-83.235,193.082,
+116.238,-77.17,191.906,
+111.734,-71.829,190.73,
+106.511,-67.179,272.584,
+100.81,-63.126,354.438,
+94.715,-59.689,436.292,
+88.373,-56.734,518.146,
+81.837,-54.234,546.598,
+75.149,-52.173,549.093,
+68.331,-50.595,548.679,
+61.428,-49.443,547.192,
+54.467,-48.732,544.594,
+47.475,-48.482,540.803,
+40.481,-48.725,535.705,
+33.536,-49.581,521.075,
+26.688,-51.015,515.732,
+19.713,-51.478,565.267,
+12.716,-51.581,561.697,
+5.722,-51.373,558.527,
+-1.254,-50.821,556.035,
+-8.19,-49.899,554.495,
+-15.064,-48.591,554.134,
+-21.852,-46.892,555.098,
+-28.534,-44.811,557.429,
+-35.093,-42.372,561.067,
+-41.524,-39.611,565.869,
+-47.83,-36.573,571.64,
+-54.014,-33.295,585.242,
+-60.114,-29.861,592.675,
+-66.164,-26.34,599.709,
+-72.2,-22.796,592.072,
+-78.26,-19.292,584.578,
+-84.393,-15.917,570.763,
+-90.623,-12.727,564.866,
+-96.971,-9.78,559.949,
+-103.448,-7.13,556.224,
+-110.055,-4.823,553.85,
+-116.783,-2.895,552.897,
+-123.614,-1.367,553.323,
+-130.523,-0.246,554.975,
+-137.486,0.477,557.612,
+-144.476,0.822,560.943,
+-150.133,0.884,563.043
+]
+# --- All Autons --- #
+
+# --- Red Autons --- #
+def red_mid_goal(): 
+    """
+    all autons are fomatted like this, with paths and other commands interspursed
+    each auton function is a different routine which is selected with the GUI below
+    we select the routine before each match
+    """
+    # Reset odometry to the starting point with the specified heading
+    inertial.set_heading(180,DEGREES)
+    reset_odometry_to_point(RMG_path1[0], RMG_path1[1])
+    # run intake stages
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    # run the first pure pursuit path
+    pure_pursuit(RMG_path1, 10, False) 
+    # scores the 3 balls intaked during the first path in the low goal
+    preroller.set_velocity(55, PERCENT)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(870, MSEC)
+    preroller.set_velocity(100, PERCENT)
+    # runs the second path reverse
+    pure_pursuit(RMG_path2, 12, True)
+    wait(100, MSEC)
+    # runs the intake to intake the next set of balls
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(100, MSEC)
+    # runs the third path towards the higher middle goal
+    pure_pursuit(RMG_path3, 35, False)
+    # reverse intake for antijam
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(250, MSEC)
+    # scores the three intaked balls
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+
+def red_matchload_7_Ball():
+    inertial.set_heading(180, DEGREES)
+    reset_odometry_to_point(RMP_path1[0], RMP_path1[1])
+    actuator.set(True)
+    wait(25, MSEC)
+    pure_pursuit(RMP_path1, 35, False)
+    stage3.spin(FORWARD)
+    PID_turn_to_heading(90, 0.3)
+    wait(50, MSEC)
+    pure_pursuit(RMP_path2, 20, True)
+    stage3.stop()
+    wait(50, MSEC)
+    PID_turn_to_heading(270, 1.2)
+    wait(20, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(400, MSEC)
+    set_drive(0,0)
+    wait(580, MSEC) 
+    scraper.set(False)
+    wait(25, MSEC)
+    set_drive(-25, -25)
+    wait(500, MSEC)
+    set_drive(0, 0)
+    brain.screen.clear_screen()
+    brain.screen.print(robot_x, robot_y)
+    wait(50, MSEC)
+    PID_turn_to_heading(45, 1.45)
+    wait(25, MSEC)
+    stagem.stop()
+    pure_pursuit(RMP_path3, 35, False)
+    wait(25, MSEC)
+    PID_turn_to_heading(45, 0.3)
+    wait(25, MSEC)
+    preroller.set_velocity(50, PERCENT)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD) 
+    stagem.spin(REVERSE)
+    stage3.spin(REVERSE)
+    wait(2000, MSEC) 
+    preroller.set_velocity(100, PERCENT)
+
+def red_solo_AWP(): 
+    inertial.set_heading(180, DEGREES)
+    reset_odometry_to_point(RMP_path1[0], RMP_path1[1])
+    actuator.set(True)
+    wait(25, MSEC)
+    pure_pursuit(RMP_path1, 35, False)
+    stage3.spin(FORWARD)
+    PID_turn_to_heading(90, 0.3)
+    wait(20, MSEC)
+    pure_pursuit(RMP_path2, 20, True)
+    stage3.stop()
+    wait(20, MSEC)
+    PID_turn_to_heading(270, 1.1)
+    wait(20, MSEC)
+    scraper.set(True)
+    wait(80, MSEC)
+    set_drive(25, 25)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(400, MSEC)
+    set_drive(0,0)
+    wait(570, MSEC) 
+    scraper.set(False)
+    wait(20, MSEC)
+    set_drive(-25, -25)
+    wait(500, MSEC)
+    set_drive(0, 0)
+    wait(20, MSEC)
+    PID_turn_to_heading(45, 1.45)
+    wait(20, MSEC)
+    stagem.stop()
+    pure_pursuit(RMP_path3, 35, False)
+    preroller.set_velocity(40, PERCENT)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD) 
+    PID_turn_to_heading(45, 0.3)
+    wait(850, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    preroller.set_velocity(100, PERCENT)
+    set_drive(-25, -25)
+    wait(500, MSEC)
+    set_drive(0, 0)
+    actuator.set(False)
+    wait(20, MSEC)
+    PID_turn_to_heading(0, 0.5)
+    pure_pursuit(AWP_path4, 35, False)
+    wait(20, MSEC)
+    PID_turn_to_heading(90, 0.4)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+
+def red_left_matchload_7_Ball():
+    inertial.set_heading(0, DEGREES)
+    reset_odometry_to_point(LMP_path1[0], LMP_path1[1])
+    actuator.set(True)
+    wait(25, MSEC)
+    pure_pursuit(LMP_path1, 35, False)
+    stage3.spin(FORWARD)
+    PID_turn_to_heading(90, 0.3)
+    wait(50, MSEC)
+    pure_pursuit(LMP_path2, 20, True)
+    stage3.stop()
+    wait(50, MSEC)
+    PID_turn_to_heading(270, 1.2)
+    wait(20, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(400, MSEC)
+    set_drive(0,0)
+    wait(580, MSEC) 
+    scraper.set(False)
+    wait(25, MSEC)
+    set_drive(-25, -25)
+    wait(500, MSEC)
+    set_drive(0, 0)
+    brain.screen.clear_screen()
+    brain.screen.print(robot_x, robot_y)
+    wait(50, MSEC)
+    PID_turn_to_heading(135, 1.45)
+    wait(25, MSEC)
+    stagem.stop()
+    pure_pursuit(LMP_path3, 35, False)
+    wait(25, MSEC)
+    PID_turn_to_heading(135, 0.3)
+    wait(25, MSEC)
+    preroller.set_velocity(50, PERCENT)
+    actuator.set(False)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE) 
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+    wait(2000, MSEC) 
+    preroller.set_velocity(100, PERCENT)
+
+def red_auton5(): brain.screen.print("Running RED Auton 5")
+def red_auton6(): brain.screen.print("Running RED Auton 6")
+
+def skills(): 
+    inertial.set_heading(180, DEGREES)
+    reset_odometry_to_point(skills_path1[0], skills_path1[1])
+    actuator.set(True)
+    wait(25, MSEC)
+    pure_pursuit(skills_path1, 35, False)
+    wait(200, MSEC)
+    PID_turn_to_heading(270, 1.2)
+    wait(200, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(500, MSEC)
+    set_drive(0,0)
+    wait(2000, MSEC) 
+    scraper.set(False)
+    wait(200, MSEC)
+    set_drive(-25, -25)
+    wait(470, MSEC)
+    set_drive(0, 0)
+    wait(200, MSEC)
+    PID_turn_to_heading(7, 1.2)
+    wait(200, MSEC)
+    pure_pursuit(skills_path3, 35, False)
+    wait(200, MSEC)
+    PID_turn_to_heading(90, 1.3)
+    wait(200, MSEC)
+    set_drive(25, 25)
+    wait(280, MSEC)
+    set_drive(0, 0)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(200, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+    wait(250, MSEC)
+    PID_turn_to_heading(90, 0.5)
+    wait(1250, MSEC)
+    stage3.stop()
+    pure_pursuit(skills_path4, 35, True)
+    wait(200, MSEC)
+    PID_turn_to_heading(265, 1.6)
+    wait(200, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    wait(400, MSEC)
+    set_drive(0,0)
+    wait(2000, MSEC)
+    get_robot_position() 
+    scraper.set(False)
+    wait(25, MSEC)
+    set_drive(-25, -25)
+    wait(300, MSEC)
+    set_drive(0, 0)
+    wait(200, MSEC)
+    PID_turn_to_heading(90, 1.5)
+    wait(200, MSEC)
+    pure_pursuit(skills_path5, 35, False)
+    wait(200, MSEC)
+    PID_turn_to_heading(90, 0.5)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(200, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+    wait(1850, MSEC)
+    set_drive(-25, -25)
+    wait(420, MSEC)
+    set_drive(0, 0)
+    wait(200, MSEC)
+    PID_turn_to_heading(30, 1)
+    wait(200, MSEC)
+    pure_pursuit(skills_path6, 35, False)
+    wait(200, MSEC)
+    PID_turn_to_heading(90, 1.5)
+    wait(200, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.stop()
+    wait(500, MSEC)
+    set_drive(0,0)
+    wait(2000, MSEC) 
+    scraper.set(False)
+    wait(200, MSEC)
+    set_drive(-25, -25)
+    wait(470, MSEC)
+    set_drive(0, 0)
+    wait(200, MSEC)
+    PID_turn_to_heading(184, 1.5)
+    wait(200, MSEC)
+    pure_pursuit(skills_path7, 35, False)
+    wait(200, MSEC)
+    PID_turn_to_heading(265, 1.5)
+    wait(200, MSEC)
+    set_drive(25, 25)
+    wait(250, MSEC)
+    set_drive(0, 0)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(200, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+    wait(200, MSEC)
+    PID_turn_to_heading(270, 0.5)
+    wait(1100, MSEC)
+    stage3.stop()
+    pure_pursuit(skills_path8, 35, True)
+    wait(200, MSEC)
+    PID_turn_to_heading(90, 1.6)
+    wait(200, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    wait(420, MSEC)
+    set_drive(0,0)
+    wait(2000, MSEC)
+    get_robot_position() 
+    scraper.set(False)
+    wait(25, MSEC)
+    set_drive(-25, -25)
+    wait(300, MSEC)
+    set_drive(0, 0)
+    wait(200, MSEC)
+    PID_turn_to_heading(270, 1.5)
+    wait(200, MSEC)
+    pure_pursuit(skills_path9, 35, False)
+    wait(200, MSEC)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(200, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+    wait(700, MSEC)
+    set_drive(-25, -25)
+    wait(300, MSEC)
+    set_drive(0, 0)
+    wait(200, MSEC)
+    PID_turn_to_heading(110, 1)
+    set_drive(-100, -100)
+    
+
+# tuning path for heading PID and lookahead tuning
+def tuning_auto(): 
+    inertial.set_heading(90, DEGREES)
+    reset_odometry_to_point(tuning_path[0], tuning_path[1])
+    pure_pursuit(tuning_path, 12, False)
+
+# --- Blue Autons ---
+# blue autons im not don coding yet
+def blue_mid_goal(): 
+
+    inertial.set_heading(180,DEGREES)
+    reset_odometry_to_point(RMG_path1[0], RMG_path1[1])
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    pure_pursuit(RMG_path1, 10, False) 
+    preroller.set_velocity(65, PERCENT)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(800, MSEC)
+    preroller.set_velocity(100, PERCENT)
+    pure_pursuit(RMG_path2, 12, True)
+    wait(100, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(100, MSEC)
+    pure_pursuit(RMG_path3, 35, False)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD)
+    stagem.spin(REVERSE)
+    wait(250, MSEC)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    stage3.spin(FORWARD)
+
+def blue_matchload_7_Ball():
+    inertial.set_heading(180, DEGREES)
+    reset_odometry_to_point(RMP_path1[0], RMP_path1[1])
+    actuator.set(True)
+    wait(25, MSEC)
+    pure_pursuit(RMP_path1, 35, False)
+    stage3.spin(FORWARD)
+    PID_turn_to_heading(90, 0.3)
+    wait(50, MSEC)
+    pure_pursuit(RMP_path2, 20, True)
+    stage3.stop()
+    wait(50, MSEC)
+    PID_turn_to_heading(270, 1.2)
+    wait(20, MSEC)
+    scraper.set(True)
+    wait(100, MSEC)
+    set_drive(25, 25)
+    preroller.spin(REVERSE)
+    stage1.spin(REVERSE)
+    stagem.spin(FORWARD)
+    wait(400, MSEC)
+    set_drive(0,0)
+    wait(580, MSEC) 
+    scraper.set(False)
+    wait(25, MSEC)
+    set_drive(-25, -25)
+    wait(500, MSEC)
+    set_drive(0, 0)
+    brain.screen.clear_screen()
+    brain.screen.print(robot_x, robot_y)
+    wait(50, MSEC)
+    PID_turn_to_heading(45, 1.45)
+    wait(25, MSEC)
+    stagem.stop()
+    pure_pursuit(RMP_path3, 35, False)
+    wait(25, MSEC)
+    PID_turn_to_heading(45, 0.3)
+    wait(25, MSEC)
+    preroller.set_velocity(50, PERCENT)
+    preroller.spin(FORWARD)
+    stage1.spin(FORWARD) 
+    stagem.spin(REVERSE)
+    stage3.spin(REVERSE)
+    wait(2000, MSEC) 
+    preroller.set_velocity(100, PERCENT)
+
+def blue_solo_AWP(): brain.screen.print("Running BLUE Solo AWP")
+def blue_auton4(): brain.screen.print("Running BLUE Auton 3")
+def blue_auton5(): brain.screen.print("Running BLUE Auton 4")
+def blue_auton6(): brain.screen.print("Running BLUE Auton 5")
+def blue_auton7(): brain.screen.print("Running BLUE Auton 6")
+def blue_auton8(): brain.screen.print("Running BLUE Auton 7")
+
+# --- Auton Function Lists ---
+red_autons = [
+    red_mid_goal, red_matchload_7_Ball, red_solo_AWP, red_left_matchload_7_Ball,
+    red_auton5, red_auton6, skills, tuning_auto
+]
+
+blue_autons = [
+    blue_mid_goal, blue_matchload_7_Ball, blue_solo_AWP, blue_auton4,
+    blue_auton5, blue_auton6, blue_auton7, blue_auton8
+]
+
+red_auton_names = [
+    "RED 7-ball Mid Goal",
+    "RED 7-ball Matchload Right Side",
+    "RED Solo AWP",
+    "RED Left Matchload 7-Ball",
+    "RED Auton 5",
+    "RED Auton 6",
+    "skills",
+    "Tuning auto"
+]
+
+blue_auton_names = [
+    "BLUE 7-ball Mid Goal",
+    "BLUE 7-ball Matchload Right Side",
+    "BLUE Solo AWP",
+    "BLUE Auton 4",
+    "BLUE Auton 5",
+    "BLUE Auton 6",
+    "BLUE Auton 7",
+    "BLUE Auton 8"
+]
+
+# --- Start of auton selector --- #
+# --- Global variable to store selection --- #
+alliance = "Red"  # Default changes based on selected 
+
+# --- Screen constants ---
+SCREEN_WIDTH = 480
+SCREEN_HEIGHT = 240
+
+# --- Draw full-screen red and blue buttons ---
+def draw_fullscreen_buttons(selected=None):
+    brain.screen.clear_screen()
+    
+    # Left half = Red
+    if selected == "Red":
+        brain.screen.set_fill_color(Color.WHITE)
+        brain.screen.set_pen_color(Color.RED)
+    else:
+        brain.screen.set_fill_color(Color.RED)
+        brain.screen.set_pen_color(Color.WHITE)
+    brain.screen.draw_rectangle(0, 0, SCREEN_WIDTH // 2, SCREEN_HEIGHT)
+    brain.screen.set_cursor(6, 6)
+    brain.screen.print("Red Alliance")
+
+    # Right half = Blue
+    if selected == "Blue":
+        brain.screen.set_fill_color(Color.WHITE)
+        brain.screen.set_pen_color(Color.BLUE)
+    else:
+        brain.screen.set_fill_color(Color.BLUE)
+        brain.screen.set_pen_color(Color.WHITE)
+    brain.screen.draw_rectangle(SCREEN_WIDTH // 2, 0, SCREEN_WIDTH // 2, SCREEN_HEIGHT)
+    brain.screen.set_cursor(6, 30)
+    brain.screen.print("Blue Alliance")
+
+# --- Detect screen tap and select alliance ---
+def select_alliance():
+    global alliance
+    draw_fullscreen_buttons()
+
+    while True:
+        if brain.screen.pressing():
+            x = brain.screen.x_position()
+
+            if x < SCREEN_WIDTH // 2:
+                alliance = "Red"
+                draw_fullscreen_buttons("Red")
+            else:
+                alliance = "Blue"
+                draw_fullscreen_buttons("Blue")
+            break
+
+        wait(5, MSEC)
+
+# --- Confirmation screen ---
+def confirm_selection():
+    brain.screen.set_fill_color(Color.RED if alliance == "Red" else Color.BLUE)
+    brain.screen.clear_screen()
+    brain.screen.set_cursor(3, 16)
+    brain.screen.set_pen_color(Color.WHITE)
+    brain.screen.print("Alliance Selected:")
+    brain.screen.draw_rectangle(140, 105, 200, 60)
+    brain.screen.set_pen_color(Color.WHITE)
+    brain.screen.set_cursor(7, 23)
+    brain.screen.print(alliance)
+
+# --- selection 8 Auton Slots --- #
+# uses potentiometer for selection because i didnt fel like coding more GUI :/
+def get_auton_number():
+    val = selector.value(PERCENT)
+    slot_width = 100 / 8  # 12.5%
+    auton = int(val // slot_width)
+    return min(max(auton, 0), 7)  # Clamp between 1 and 8
+
+# --- Show live auton number and wait for tap --- #
+def show_auton_selector():
+    brain.screen.clear_screen()
+    brain.screen.set_pen_color(Color.WHITE)
+    brain.screen.set_fill_color(Color.BLACK)
+
+    last_auton = -1
+
+    # Wait for any touch to be released before showing the selector
+    while brain.screen.pressing():
+        wait(10, MSEC)
+
+    while True:
+        auton = get_auton_number()
+        auton_name = red_auton_names[auton] if alliance == "Red" else blue_auton_names[auton]
+
+        # Only redraw screen if selection changed
+        if auton != last_auton:
+            brain.screen.clear_screen()
+            brain.screen.set_cursor(3, 6)
+            brain.screen.print("Auton Selected:")
+            brain.screen.set_cursor(6, 6)
+            brain.screen.print("Auton {}:".format(auton + 1))
+            brain.screen.set_cursor(7, 6)
+            brain.screen.print(auton_name)
+            brain.screen.set_cursor(10, 6)
+            brain.screen.print("Tap screen to confirm")
+            last_auton = auton
+
+        # Detect full press and release sequence
+        if brain.screen.pressing():
+            # Wait for release
+            while brain.screen.pressing():
+                wait(10, MSEC)
+
+            # Optional: small buffer to avoid ghost presses
+            wait(100, MSEC)
+
+            # Final confirmation screen exits GUI after this
+            brain.screen.clear_screen()
+            brain.screen.set_fill_color(Color.BLACK)
+            brain.screen.set_pen_color(Color.WHITE)
+            brain.screen.set_cursor(5, 6)
+            brain.screen.print("Selected Auton:")
+            brain.screen.set_cursor(7, 6)
+            brain.screen.print("Auton {}: {}".format(auton + 1, auton_name))
+            brain.screen.set_cursor(10, 6)
+            brain.screen.print("Ready to run")
+
+            # Do NOT allow loop to run again — return
+            return auton
+
+        wait(50, MSEC)
+
+# --- Run the selected auton --- #
+# called in autonomous
+def run_selected_auton(auton_index):
+    if alliance == "Red":
+        red_autons[auton_index]()
+    else:
+        blue_autons[auton_index]()
+
+# --- Run GUI --- #
+def run_alliance_gui():
+    select_alliance()
+    confirm_selection()
+    wait(1250, MSEC)  # Small pause before next step to confirm we selected the right alliance
+    get_auton_number()
+    show_auton_selector()
+
+# --- calls the GUI so the auton routine is selected befor auton --- #
+run_alliance_gui() # Select Red or Blue
+auton_index = show_auton_selector() # Select auton 0–7
+
+# --- End of auton selector --- #
+
+def autonomous():
+    # Set motors to brake for endpoint accuracy
+    frontright.set_stopping(BRAKE)
+    backright.set_stopping(BRAKE)
+    stackright.set_stopping(BRAKE)
+    frontleft.set_stopping(BRAKE)
+    backleft.set_stopping(BRAKE)
+    stackleft.set_stopping(BRAKE)
+    run_selected_auton(auton_index) # Run the selected auton
+
+def driver_control():
+    global loaded, up, open, scraping
+    frontright.set_stopping(COAST)
+    backright.set_stopping(COAST)
+    stackright.set_stopping(COAST)
+    frontleft.set_stopping(COAST)
+    backleft.set_stopping(COAST)
+    stackleft.set_stopping(COAST)
+
+    while True:
+        # calls all functions defined in the driver controls class
+        set_drive(controller1.axis3.position(),controller1.axis2.position())
+        drivercontrols().loading()
+        drivercontrols().upperdump()
+        drivercontrols().lowerdump()   
+        drivercontrols().actuation()
+        drivercontrols().scrape()
+        #drivercontrols().colorsort()
+    
+competition = Competition(driver_control, autonomous)
